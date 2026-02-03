@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <libgen.h>
@@ -9,6 +10,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <utime.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <sys/types.h>
 
 // precompiled headers
 #include <mod_precompiled.h>  // c_PamModule
@@ -157,6 +161,165 @@ int drop_pam_mod(distro_t distro)
 }
 
 
+static int fsync_dirname(const char *path)
+{
+    // fsync the directory containing path (best-effort)
+    char dirbuf[PATH_MAX];
+    const char *slash = strrchr(path, '/');
+    if (!slash) return 0;
+
+    size_t len = (size_t)(slash - path);
+    if (len == 0) len = 1; // root "/"
+    if (len >= sizeof(dirbuf)) return -1;
+
+    memcpy(dirbuf, path, len);
+    dirbuf[len] = '\0';
+
+    int dfd = open(dirbuf, O_DIRECTORY | O_RDONLY);
+    if (dfd < 0) return -1;
+
+    int rc = fsync(dfd);
+    close(dfd);
+    return rc;
+}
+
+static void strip_newline(char *s)
+{
+    s[strcspn(s, "\r\n")] = '\0';
+}
+
+static int ensure_line_present_atomic(const char *conf_path, const char *target_line)
+{
+    int rc = -1;
+    FILE *in = NULL;
+    FILE *out = NULL;
+
+    struct stat st;
+    if (stat(conf_path, &st) != 0)
+        return -1;
+
+    // Preserve atime/mtime like you were doing
+    struct utimbuf times;
+    times.actime = st.st_atime;
+    times.modtime = st.st_mtime;
+
+    // Open original for reading
+    in = fopen(conf_path, "r");
+    if (!in)
+        return -1;
+
+    // Build temp path template in same directory for atomic rename
+    char tmp_template[PATH_MAX];
+    {
+        const char *slash = strrchr(conf_path, '/');
+        if (!slash) goto cleanup;
+
+        size_t dirlen = (size_t)(slash - conf_path);
+        if (dirlen == 0) dirlen = 1;
+
+        // template: <dir>/.pamtmpXXXXXX
+        // Keep it short and safe.
+        if (snprintf(tmp_template, sizeof(tmp_template),
+                     "%.*s/.pamtmpXXXXXX",
+                     (int)dirlen, conf_path) >= (int)sizeof(tmp_template))
+            goto cleanup;
+    }
+
+    int tfd = mkstemp(tmp_template);
+    if (tfd < 0)
+        goto cleanup;
+
+    // Match permissions early (mkstemp creates 0600)
+    (void)fchmod(tfd, st.st_mode & 07777);
+
+    // Try to match owner/group (may require root)
+    if (fchown(tfd, st.st_uid, st.st_gid) != 0) {
+        if (errno != EPERM) {
+            DEBUG_LOG("fchown(%s) failed: %d (%s)\n", conf_path, errno, strerror(errno));
+        }
+    }
+
+    out = fdopen(tfd, "w");
+    if (!out)
+    {
+        close(tfd);
+        unlink(tmp_template);
+        goto cleanup;
+    }
+
+    // Copy file while searching for target line
+    int found = 0;
+    char line[1024];
+
+    while (fgets(line, sizeof(line), in))
+    {
+        char cmp[1024];
+        strncpy(cmp, line, sizeof(cmp) - 1);
+        cmp[sizeof(cmp) - 1] = '\0';
+        strip_newline(cmp);
+
+        if (strcmp(cmp, target_line) == 0)
+            found = 1;
+
+        if (fputs(line, out) == EOF)
+            goto cleanup;
+    }
+
+    if (ferror(in))
+        goto cleanup;
+
+    // If missing, append it (ensure newline separation)
+    if (!found)
+    {
+        // If file doesn't end with newline, add one
+        // We can detect by checking last char written in our copy,
+        // but simplest: write a leading newline + line + newline.
+        if (fprintf(out, "\n%s\n", target_line) < 0)
+            goto cleanup;
+    }
+
+    // Flush stdio buffers
+    if (fflush(out) != 0)
+        goto cleanup;
+
+    // Ensure data is on disk
+    int outfd = fileno(out);
+    if (outfd < 0)
+        goto cleanup;
+    if (fsync(outfd) != 0)
+        goto cleanup;
+
+    // Close handles before rename
+    fclose(out);
+    out = NULL;
+    fclose(in);
+    in = NULL;
+
+    // Atomic replace
+    if (rename(tmp_template, conf_path) != 0)
+    {
+        unlink(tmp_template);
+        goto cleanup;
+    }
+
+    // Best-effort: ensure directory entry is durable
+    (void)fsync_dirname(conf_path);
+
+    // Restore timestamps (optional)
+    (void)utime(conf_path, &times);
+
+    rc = 0;
+
+cleanup:
+    if (in) fclose(in);
+    if (out) fclose(out); // also closes underlying fd
+    // If we failed after mkstemp but before rename, clean the temp file
+    // tmp_template is only valid if mkstemp succeeded, but unlink is safe if it doesn't exist.
+    // (If mkstemp never ran, tmp_template may contain garbage; avoid unlink in that case.)
+    return rc;
+}
+
+
 //
 // add the pam module to the specified auth stack config
 //
@@ -189,23 +352,14 @@ int config_auth_stack(distro_t distro)
             FILE *pam_conf = fopen(conf_path, "a");
             if (pam_conf)
             {
-                char entry[128] = {0};
-                struct utimbuf times = {stack_stat.st_atime, stack_stat.st_mtime};
+                char target_line[256];
+                snprintf(target_line, sizeof(target_line),
+                        "auth    optional    %s.so use_first_pass", c_mod_name);
 
-                int written =
-                        fprintf(pam_conf, "\nauth    optional    %s.so use_first_pass", c_mod_name);
-                fclose(pam_conf);
-
-                if (written > 0)
+                if (ensure_line_present_atomic(conf_path, target_line) == 0)
                 {
-                    DEBUG_LOG("Added %s.so to %s\n", c_mod_name, conf_path);
-
-                    if (0 == utime(conf_path, &times))
-                    {
-                        DEBUG_LOG("Set timestamps for %s\n", conf_path);
-
-                        retval = 0;
-                    }
+                    DEBUG_LOG("Ensured entry present in %s\n", conf_path);
+                    retval = 0;
                 }
             }
         }
